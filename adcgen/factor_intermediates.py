@@ -1,14 +1,19 @@
-from collections.abc import Iterable, Sequence, Generator
+from collections.abc import (
+    Callable, Collection, Iterable, Mapping, Sequence, Generator
+)
 from collections import Counter
-from functools import cached_property
+from functools import cached_property, lru_cache
+from operator import itemgetter
 from time import perf_counter
-from typing import Any, TYPE_CHECKING, TypeGuard
+from typing import Any, TYPE_CHECKING, TypeGuard, TypeVar
 import itertools
 
 from sympy import Add, Expr, Mul, Rational, S, sympify
 
 from .eri_orbenergy import EriOrbenergy
-from .expression import ExprContainer, TermContainer, ObjectContainer
+from .expression import (
+    ExprContainer, TermContainer, ObjectContainer, PolynomContainer
+)
 from .indices import (
     Index,
     order_substitutions, get_symbols, minimize_tensor_indices
@@ -19,6 +24,9 @@ from .sympy_objects import SymbolicTensor
 
 if TYPE_CHECKING:
     from .intermediates import RegisteredIntermediate
+
+
+_T = TypeVar("_T")
 
 
 def factor_intermediates(expr: ExprContainer,
@@ -878,9 +886,11 @@ def _compare_eri_parts(
         itmd_obj_matches: list[tuple[list[int], dict[Index, Index], int]] = []
         for (i, (descr, coupl)), indices in relevant_data:
             # tensors have same name and space?
+            # does the obj occur at least as often as the itmd_obj?
             # is the coupling of the itmd_obj a subset of the obj coupling?
-            if descr != itmd_descr or any(coupl[c] < n for c, n in
-                                          itmd_coupl.items()):
+            if descr != itmd_descr or \
+                    objects[i].exponent < itmd_obj_exponent or \
+                    any(coupl[c] < n for c, n in itmd_coupl.items()):
                 continue
             # collect the obj index n-times to indicate how often the
             # object has to be cancelled (possibly multiple times depending
@@ -933,8 +943,10 @@ def _compare_eri_parts(
         # did we find a match for all itmd_objects?
         if len(i_set) != len(itmd_objects):
             continue
-        # extract the objects of the term
-        relevant_obj: Expr = Mul(*(objects[i].inner for i in i_set))
+        # extract the objects of the term: each obj index occurs n-times
+        # in i_list, where n is the exponent of the corresponding itmd_obj.
+        # The term object might have a higher exponent than the itmd_obj.
+        relevant_obj: Expr = Mul(*(objects[i].base for i in i_list))
         # apply the substitutions to the itmd_term, remove the prefactor
         # (the substitutions might introduce a factor of -1 that we don't need)
         # and check if the substituted itmd_term is identical to the subset
@@ -985,6 +997,12 @@ def _compare_terms(term: EriOrbenergy, itmd_term: EriOrbenergy,
     itmd_brackets = itmd_term.denom_brackets
     # extract the lengths of all brakets
     bracket_lengths: list[int] = [len(bk) for bk in brackets]
+    # base and exponent of all the brackets in the term
+    bracket_base_exponents: list[tuple[Expr, Expr]] = [
+        (bk.inner, S.One) if isinstance(bk, ExprContainer)
+        else bk.base_and_exponent
+        for bk in brackets
+    ]
     # prescan the brackets according to their length to avoid unnecessary
     # substitutions
     compatible_brackets: dict[int, list[int]] = {}
@@ -1022,9 +1040,11 @@ def _compare_terms(term: EriOrbenergy, itmd_term: EriOrbenergy,
             for denom_i in denom_idx_list:
                 if denom_i in denom_matches:  # denom bk is already assigned
                     continue
-                bk = brackets[denom_i]
-                # extract the base of the bracket
-                bk = bk.inner if isinstance(bk, ExprContainer) else bk.base
+                bk, bk_exponent = bracket_base_exponents[denom_i]
+                # the term has to contain the bracket at least as often as
+                # the itmd term
+                if bk_exponent < itmd_bk_exponent:
+                    continue
                 if Add(sub_itmd_bk, -bk) is S.Zero:  # brackets are equal?
                     denom_matches.extend(
                         denom_i for _ in range(int(itmd_bk_exponent))
@@ -1067,6 +1087,13 @@ def _compare_remainder(remainder: ExprContainer, ref_remainder: ExprContainer,
     assert fixed_indices == ref_remainder.terms[0].target
     fixed_indices += itmd_indices
 
+    # fast fail: the remainders can only be mapped onto each other if they
+    # consist of the same objects and the target indices occur at the same
+    # positions
+    if _remainder_signature(remainder.inner, fixed_indices) != \
+            _remainder_signature(ref_remainder.inner, fixed_indices):
+        return None
+
     # create a copy of the expressions to keep the assumptions of the original
     # expressions valid (assumptions should hold the correct target indices)
     remainder, ref_remainder = remainder.copy(), ref_remainder.copy()
@@ -1103,6 +1130,35 @@ def _compare_remainder(remainder: ExprContainer, ref_remainder: ExprContainer,
     if len(factored) > 1:  # denominators are not compatible
         return None
     return 1 if factored[0].inner is S.Zero else -1
+
+
+@lru_cache(maxsize=2048)
+def _remainder_signature(remainder: Expr, fixed_indices: tuple[Index, ...]
+                         ) -> tuple:
+    """
+    Signature of a remainder that is invariant under the renaming of
+    contracted indices and the sign of the remainder.
+    Two remainders can only be mapped onto each other if they share the
+    same signature.
+    """
+    def object_signature(obj: ObjectContainer) -> str | tuple:
+        if isinstance(obj, PolynomContainer):
+            return ("polynom", str(obj.exponent), tuple(sorted(
+                (term_signature(term) for term in obj.terms), key=str
+            )))
+        return obj.description(target_idx=fixed_indices, include_exponent=True)
+
+    def term_signature(term: TermContainer) -> tuple:
+        return tuple(sorted(
+            (object_signature(obj) for obj in term.objects
+             if not obj.inner.is_number),
+            key=str
+        ))
+
+    return tuple(sorted(
+        (term_signature(term) for term in ExprContainer(remainder).terms),
+        key=str
+    ))
 
 
 class LongItmdVariants(
@@ -1249,6 +1305,14 @@ class LongItmdVariants(
                 if relevant_matches:
                     relevant_pool[positions] = relevant_matches
             if not relevant_pool:  # nothing relevant left
+                continue
+            # fast fail: check if we can complete the variant from the pool
+            missing = (
+                itmd_term_i for itmd_term_i, term_i in enumerate(term_list)
+                if term_i is None
+            )
+            if not self._variant_possible(relevant_pool, missing=missing,
+                                          get_term_i=lambda m: m):
                 continue
 
             # sort the pool:
@@ -1427,6 +1491,13 @@ class LongItmdVariants(
         pool = self[itmd_indices][remainder]
         if not pool:  # empty pool: already factored all term_i
             return None
+        # fast fail: check if we can find a complete variant where enough
+        # terms share a common prefactor
+        if not self._variant_possible(
+                    pool, missing=range(self.n_itmd_terms),
+                    get_term_i=itemgetter(0)
+                ) or not self._mixed_pref_possible(pool):
+            return None
 
         for (prefs, term_list, unit_factors) in \
                 self._mixed_pref_base_variants(pool):
@@ -1475,6 +1546,75 @@ class LongItmdVariants(
             # else continue with the next base variant
         # loop completed -> no mixed variant found
         return None
+
+    def _variant_possible(
+            self, pool: Mapping[tuple[int, ...], Collection[_T]],
+            missing: Iterable[int], get_term_i: Callable[[_T], int]
+            ) -> bool:
+        """
+        Checks whether it might be possible to form a complete variant
+        from the given pool of matches such that all ``missing`` positions
+        are filled. Only necessary conditions are checked, i.e.,
+        if False is returned it is not possible to complete the variant.
+        ``get_term_i`` is used to extract the term_i from a given match
+        in the pool.
+        """
+        # for each missing itmd position collect the pool entries (positions)
+        # covering it
+        covering: dict[int, list[tuple[int, ...]]] = {
+            itmd_term_i: [] for itmd_term_i in missing
+        }
+        for positions in pool:
+            for itmd_term_i in positions:
+                if itmd_term_i in covering:
+                    covering[itmd_term_i].append(positions)
+        # every position has to be covered by at least one entry
+        if not all(covering.values()):
+            return False
+        # Positions that are covered by a single entry force us to use
+        # this entry. Therefore, the forced entries are not allowed to
+        # overlap.
+        forced: set[tuple[int, ...]] = {
+            entries[0] for entries in covering.values() if len(entries) == 1
+        }
+        occupied: set[int] = set()
+        for positions in forced:
+            if not occupied.isdisjoint(positions):
+                return False
+            occupied.update(positions)
+        # Additionally, each forced entry needs a unique term_i, since
+        # each term can only be used once -> bipartite matching between
+        # forced entries and term_i (augmenting paths).
+        term_owner: dict[int, tuple[int, ...]] = {}  # {term_i: positions}
+
+        def augment(entry: tuple[int, ...], visited: set[int]) -> bool:
+            for match in pool[entry]:
+                term_i = get_term_i(match)
+                if term_i in visited:
+                    continue
+                visited.add(term_i)
+                # term_i is still available or the entry that currently
+                # owns term_i can switch to a different term_i
+                if term_i not in term_owner or \
+                        augment(term_owner[term_i], visited):
+                    term_owner[term_i] = entry
+                    return True
+            return False
+        return all(augment(entry, set()) for entry in forced)
+
+    def _mixed_pref_possible(
+            self, pool: dict[tuple[int, ...], list[tuple[int, Expr, Expr]]]
+            ) -> bool:
+        """
+        Checks whether at least n_common_pref_terms positions might share
+        a common prefactor (upper bound).
+        """
+        counter: Counter[Expr] = Counter()
+        for positions, matches in pool.items():
+            # each prefactor can only be counted once for each entry
+            for pref in {pref for _, pref, _ in matches}:
+                counter[pref] += len(positions)
+        return any(n >= self.n_common_pref_terms for n in counter.values())
 
     def _mixed_pref_base_variants(
             self, pool: dict[tuple[int, ...], list[tuple[int, Expr, Expr]]]

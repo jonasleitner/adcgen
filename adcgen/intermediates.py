@@ -105,6 +105,16 @@ class RegisteredIntermediate:
             raise AttributeError(f"No order defined for {self.name}.")
         return self._order
 
+    @cached_property
+    def min_order(self) -> int:
+        """
+        Lowest perturbation theoretical order of the terms in the
+        fully expanded intermediate.
+        """
+        itmd = self.expand_itmd(wrap_result=True, fully_expand=True)
+        assert isinstance(itmd, ExprContainer)
+        return min(term.order for term in itmd.expand().terms)
+
     @property
     def default_idx(self) -> tuple[str, ...]:
         """Names of the default indices of the intermediate."""
@@ -444,15 +454,18 @@ class RegisteredIntermediate:
         # -> terms to consider need to have a denominator
         # Also the pt order of the term needs to be high enough for the
         # current intermediate
+        # (the intermediate might contain terms of lower order than the
+        # order of the intermediate, e.g., the re residuals)
+        min_order = self.min_order
         if self.itmd_type == 't_amplitude' and self.name != 't4_2':
             term_is_relevant = [
-                term.order >= self.order and
+                term.order >= min_order and
                 any(o.exponent < S.Zero and o.contains_only_orb_energies
                     for o in term.objects)
                 for term in terms
             ]
         else:
-            term_is_relevant = [term.order >= self.order for term in terms]
+            term_is_relevant = [term.order >= min_order for term in terms]
         # no term has a denominator or a sufficient pt order
         # -> can't factor the itmd
         if not any(term_is_relevant):
