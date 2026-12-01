@@ -1223,7 +1223,7 @@ class p0_3_oo(RegisteredIntermediate):
         p0 = (- Rational(1, 2) *
               t2(indices=(i, k, a, b), wrap_result=False) *
               td2(indices=(j, k, a, b), wrap_result=False))
-        p0 += p0.subs({i: j, j: i}, simultaneous=True)
+        p0 += p0.subs({i: j, j: i}, simultaneous=True)  # type: ignore
 
         target = (i, j)
         if fully_expand:
@@ -1328,7 +1328,7 @@ class p0_3_vv(RegisteredIntermediate):
         p0 = (Rational(1, 2) *
               t2(indices=(i, j, a, c), wrap_result=False) *
               td2(indices=(i, j, b, c), wrap_result=False))
-        p0 += p0.subs({a: b, b: a}, simultaneous=True)
+        p0 += p0.subs({a: b, b: a}, simultaneous=True)  # type: ignore
 
         target = (a, b)
         if fully_expand:
