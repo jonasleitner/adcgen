@@ -1,9 +1,120 @@
+from adcgen.eri_orbenergy import EriOrbenergy
 from adcgen.expression import ExprContainer, import_from_sympy_latex
-from adcgen.factor_intermediates import factor_intermediates
-from adcgen.intermediates import t2eri_2, p0_3_oo
+from adcgen.factor_intermediates import (
+    factor_intermediates, _compare_eri_parts, _compare_terms,
+    _remainder_signature, LongItmdVariants
+)
+from adcgen.indices import get_symbols
+from adcgen.intermediates import t2eri_2, p0_3_oo, t2_1_re_residual
 from adcgen.simplify import simplify
 
 from sympy import Add, S
+
+
+def _eri_orbenergy(latex: str, target: str) -> EriOrbenergy:
+    expr = import_from_sympy_latex(latex, convert_default_names=True)
+    expr.make_real()
+    expr.set_target_idx(target)
+    return EriOrbenergy(expr.terms[0]).canonicalize_sign()
+
+
+class TestCompareExponents:
+    itmd = r"\frac{{V^{ij}_{ab}}}{{e_{a}} + {e_{b}} - {e_{i}} - {e_{j}}}"
+    itmd_sq = (r"\frac{{V^{ij}_{ab}}^{2}}"
+               r"{\left({e_{a}} + {e_{b}} - {e_{i}} - {e_{j}}\right)^{2}}")
+
+    def test_term_exponent_larger(self):
+        # V^2 / D^2 contains V / D once
+        term = _eri_orbenergy(self.itmd_sq, "")
+        itmd = _eri_orbenergy(self.itmd, "ijab")
+        eri_variants = _compare_eri_parts(term, itmd)
+        assert eri_variants is not None
+        assert all(eri_i == [0] for eri_i, _, _, _ in eri_variants)
+        variants = _compare_terms(term, itmd)
+        assert variants is not None
+        assert all(v["eri_i"] == [0] and v["denom_i"] == [0]
+                   for v in variants)
+
+    def test_term_exponent_smaller(self):
+        itmd = _eri_orbenergy(self.itmd_sq, "ijab")
+        # V / D does not contain V^2 / D^2
+        term = _eri_orbenergy(self.itmd, "")
+        assert _compare_eri_parts(term, itmd) is None
+        assert _compare_terms(term, itmd) is None
+        # V^2 / D does not contain V^2 / D^2
+        term = _eri_orbenergy(
+            r"\frac{{V^{ij}_{ab}}^{2}}{{e_{a}} + {e_{b}} - {e_{i}} - {e_{j}}}",
+            ""
+        )
+        assert _compare_eri_parts(term, itmd) is not None
+        assert _compare_terms(term, itmd) is None
+
+
+class TestFastFail:
+    def test_variant_possible(self):
+        variants = LongItmdVariants(3)
+
+        def possible(pool):
+            return variants._variant_possible(
+                pool, missing=range(3), get_term_i=lambda m: m
+            )
+        assert possible({(0,): {1}, (1,): {2}, (2,): {3}})
+        # position 2 is not covered
+        assert not possible({(0,): {1}, (1,): {2}})
+        # 0 and 2 are only covered by overlapping entries
+        assert not possible({(0, 1): {1}, (1, 2): {2}})
+        # 0 and 1 are only covered by entries with the same single term
+        assert not possible({(0,): {1}, (1,): {1}, (2,): {2}})
+        # ... which is fine if one of the entries has an alternative
+        assert possible({(0,): {1, 4}, (1,): {1}, (2,): {2}})
+        # augmenting path: 0 -> 1 has to be swapped to 0 -> 4
+        assert possible({(0,): {1, 4}, (1,): {1}, (2,): {4, 2}})
+        assert not possible({(0,): {1, 4}, (1,): {1}, (2,): {4}})
+        # only check the missing positions
+        assert variants._variant_possible(
+            {(1,): {2}, (2,): {3}}, missing=(1, 2), get_term_i=lambda m: m
+        )
+
+    def test_mixed_pref_possible(self):
+        variants = LongItmdVariants(3)  # 2 terms need a common pref
+        one, two = S.One, S(2)
+        assert not variants._mixed_pref_possible(
+            {(0,): [(1, one, one)], (1,): [(2, two, one)]}
+        )
+        assert variants._mixed_pref_possible(
+            {(0,): [(1, one, one)], (1,): [(2, two, one), (3, one, one)]}
+        )
+        assert variants._mixed_pref_possible({(0, 1): [(1, two, one)]})
+        # the same pref for the same positions only counts once
+        assert not variants._mixed_pref_possible(
+            {(0,): [(1, one, one), (2, one, one)]}
+        )
+
+    def test_remainder_signature(self):
+        def signature(latex: str, fixed: str):
+            expr = import_from_sympy_latex(latex, convert_default_names=True)
+            expr.make_real()
+            return _remainder_signature(expr.inner, tuple(get_symbols(fixed)))
+
+        ref = signature(
+            r"\frac{{V^{ik}_{ac}} {X^{jk}_{bc}}}"
+            r"{{e_{a}} + {e_{c}} - {e_{i}} - {e_{k}}}", "ijab"
+        )
+        # rename contracted indices and change the sign
+        assert ref == signature(
+            r"-\frac{{V^{il}_{ad}} {X^{jl}_{bd}}}"
+            r"{{e_{a}} + {e_{d}} - {e_{i}} - {e_{l}}}", "ijab"
+        )
+        # swap target indices
+        assert ref != signature(
+            r"\frac{{V^{jk}_{ac}} {X^{ik}_{bc}}}"
+            r"{{e_{a}} + {e_{c}} - {e_{j}} - {e_{k}}}", "ijab"
+        )
+        # different denominator
+        assert ref != signature(
+            r"\frac{{V^{ik}_{ac}} {X^{jk}_{bc}}}"
+            r"{\left({e_{a}} + {e_{c}} - {e_{i}} - {e_{k}}\right)^{2}}", "ijab"
+        )
 
 
 class TestFactorIntermediates:
@@ -144,6 +255,18 @@ class TestFactorIntermediates:
         ref.make_real()
 
         assert Add(res.inner, -ref.inner) is S.Zero
+
+    def test_re_residual_low_order_terms(self):
+        # the residual contains terms of lower order than the order of the
+        # intermediate (the maximum order) -> they have to be considered
+        # during the factorization too
+        residual = t2_1_re_residual()
+        assert residual.min_order == 1
+        test = residual.expand_itmd("ijab", fully_expand=False)
+        assert isinstance(test, ExprContainer)
+        test.make_real()
+        res = factor_intermediates(test, types_or_names="t2_1_re_residual")
+        assert res.inner is S.Zero
 
     def test_repeated_indices(self):
         # Short intermediate

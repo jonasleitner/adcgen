@@ -249,24 +249,28 @@ class ObjectContainer(Container):
         from ..intermediates import Intermediates
 
         if isinstance(self.base, SymbolicTensor):
+            # the order of base^n is n times the order of the base
+            exponent = self.exponent
+            assert exponent.is_Integer
+            n = abs(int(exponent))
             name = self.name
             assert name is not None
             if name == tensor_names.eri:  # eri
-                return 1
+                return n
             elif is_t_amplitude(name):
                 _, ext = split_t_amplitude_name(name)
-                return int(ext.replace('c', ''))
+                return int(ext.replace('c', '')) * n
             elif is_gs_density(name):
                 # we might have p / p2 / p3 / ...
                 _, ext = split_gs_density_name(name)
                 if ext:
-                    return int(ext)
+                    return int(ext) * n
             # all intermediates
             longname = self.longname(True)
             assert longname is not None
             itmd_cls = Intermediates().available.get(longname, None)
             if itmd_cls is not None:
-                return itmd_cls.order
+                return itmd_cls.order * n
         return 0
 
     @cached_member
