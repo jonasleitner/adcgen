@@ -1,5 +1,6 @@
 from collections.abc import Sequence
 from collections import Counter
+from itertools import combinations
 from typing import TypeGuard
 
 from sympy import Add, Basic, Expr, Mul, Pow, Rational, S, nsimplify
@@ -446,9 +447,60 @@ class EriOrbenergy:
                 res *= term
             return res
 
+        def base_and_exponent(bracket: ExprContainer | PolynomContainer
+                              ) -> tuple[Expr, Expr]:
+            if isinstance(bracket, ExprContainer):
+                return bracket.inner, S.One
+            return bracket.base_and_exponent
+
+        def cancel_exact(num: ExprContainer,
+                         denom: list[ExprContainer | PolynomContainer],
+                         pref: Expr) -> ExprContainer | None:
+            # Try to cancel the numerator completely by removing multiple
+            # brackets at once. For this we need to try all combinations.
+            # While it is not strictly needed to have the denominators sorted,
+            # only sorting garuantees a consistent result.
+            num_prefs = num.inner.as_coefficients_dict()
+            bases = [base_and_exponent(bracket)[0] for bracket in denom]
+            for n in range(1, len(denom) + 1):
+                for combination in combinations(range(len(denom)), n):
+                    # build the bracket we try to cancel
+                    bracket_sum = Add(*(bases[i] for i in combination))
+                    # extract the prefactor for an arbitrary orbital energy
+                    # in the denominator and map it to the coefficient in the
+                    # numerator. Since we only want to check whether the
+                    # scaled denominator is equal to the numerator
+                    # this should be safe!
+                    orb_energy, coeff = next(
+                        iter(bracket_sum.as_coefficients_dict().items())
+                    )
+                    factor = num_prefs.get(orb_energy, S.Zero) / coeff
+                    if factor is S.Zero or \
+                            (num.inner - factor * bracket_sum).expand() \
+                            is not S.Zero:
+                        continue
+                    result = S.Zero
+                    for bracket_i in combination:
+                        new_denom = [
+                            Pow(base, exponent - 1) if i == bracket_i
+                            else Pow(base, exponent)
+                            for i, (base, exponent) in
+                            enumerate(map(base_and_exponent, denom))
+                        ]
+                        logger.info(
+                            f"Cancelling: {ExprContainer(bases[bracket_i])}"
+                        )
+                        result += pref * factor * self.eri / Mul(*new_denom)
+                    assert isinstance(result, ExprContainer)
+                    return result
+            return None
+
         def cancel(num: ExprContainer,
                    denom: list[ExprContainer | PolynomContainer],
                    pref: Expr) -> ExprContainer:
+            # first try to cancel the numerator completely.
+            if (result := cancel_exact(num, denom, pref)) is not None:
+                return result
             num = num.copy()  # avoid in place modification
             cancelled_result = None
             for bracket_i, bracket in enumerate(denom):
@@ -516,6 +568,11 @@ class EriOrbenergy:
                         cancelled_result += \
                             pref * self.eri * num / multiply(denom)
                     break
+            else:
+                # loop exhausted and we cancelled some brackets but but not
+                # all, while the numerator is still not fully cancelled
+                if cancelled_result is not None:
+                    cancelled_result += pref * self.eri * num / multiply(denom)
             # return just the term if it was not possible to successfully
             # cancel any bracket
             assert (cancelled_result is None or
